@@ -7648,6 +7648,8 @@ struct server {
     pthread_cond_t clients_cv;
     job *head;
     job *tail;
+    job *primary_head;
+    job *primary_tail;
     bool stopping;
     int clients;
     uint64_t seq;
@@ -7667,6 +7669,7 @@ struct job {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool primary_only;
+    double queued_at;
     job *next;
 };
 
@@ -11359,26 +11362,48 @@ static bool enqueue(server *s, job *j) {
         pthread_mutex_unlock(&s->mu);
         return false;
     }
-    if (s->tail) s->tail->next = j; else s->head = j;
-    s->tail = j;
-    pthread_cond_signal(&s->cv);
+    j->next = NULL;
+    j->queued_at = now_sec();
+    if (j->primary_only) {
+        if (s->primary_tail) s->primary_tail->next = j; else s->primary_head = j;
+        s->primary_tail = j;
+    } else {
+        if (s->tail) s->tail->next = j; else s->head = j;
+        s->tail = j;
+    }
+    pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
     return true;
 }
 
-static job *dequeue(server *s) {
-    pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
-    if (!s->head) {
-        pthread_mutex_unlock(&s->mu);
-        return NULL;
-    }
-    job *j = s->head;
-    s->head = j->next;
-    if (!s->head) s->tail = NULL;
-    pthread_mutex_unlock(&s->mu);
+static job *dequeue_from_list(job **head, job **tail) {
+    job *j = *head;
+    if (!j) return NULL;
+    *head = j->next;
+    if (!*head) *tail = NULL;
     j->next = NULL;
     return j;
+}
+
+static job *dequeue_for_worker(server *s, int worker_id) {
+    pthread_mutex_lock(&s->mu);
+    for (;;) {
+        if (worker_id == 0 && s->primary_head) {
+            job *j = dequeue_from_list(&s->primary_head, &s->primary_tail);
+            pthread_mutex_unlock(&s->mu);
+            return j;
+        }
+        if (s->head) {
+            job *j = dequeue_from_list(&s->head, &s->tail);
+            pthread_mutex_unlock(&s->mu);
+            return j;
+        }
+        if (s->stopping) {
+            pthread_mutex_unlock(&s->mu);
+            return NULL;
+        }
+        pthread_cond_wait(&s->cv, &s->mu);
+    }
 }
 
 typedef struct {
@@ -11406,12 +11431,14 @@ static void *worker_main(void *arg) {
     server *exec = wa->exec;
     const int worker_id = wa->id;
     for (;;) {
-        job *j = dequeue(queue);
+        job *j = dequeue_for_worker(queue, worker_id);
         if (!j) break;
-        if (worker_id != 0 && j->primary_only) {
-            if (enqueue(queue, j)) {
-                usleep(1000);
-                continue;
+        if (j->queued_at > 0) {
+            const double wait_ms = (now_sec() - j->queued_at) * 1000.0;
+            if (wait_ms >= 1.0) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: worker %d dequeued %s request after %.1f ms",
+                           worker_id, j->primary_only ? "primary" : "shared", wait_ms);
             }
         }
         generate_job(exec, j);
@@ -11778,6 +11805,19 @@ static void log_context_memory(ds4_backend backend, int ctx_size) {
                m.comp_cap);
 }
 
+static void log_worker_memory_policy(ds4_backend backend, int ctx_size, int workers) {
+    if (workers <= 1) return;
+    ds4_context_memory m = ds4_context_memory_estimate(backend, ctx_size);
+    const double per_worker_mib = (double)m.total_bytes / (1024.0 * 1024.0);
+    server_log(DS4_LOG_WARNING,
+               "ds4-server: --workers=%d uses session-pool concurrency; KV context buffers are allocated per worker (about %.2f MiB each, %.2f MiB total before model weights)",
+               workers, per_worker_mib, per_worker_mib * (double)workers);
+    if ((uint32_t)ctx_size >= ds4_think_max_min_context()) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: large context with --workers > 1 is not vLLM-style shared KV; for 1M context on tight-memory systems keep --workers 1");
+    }
+}
+
 static void server_close_resources(server *s) {
     if (s->trace) {
         fclose(s->trace);
@@ -11832,7 +11872,7 @@ static void usage(FILE *fp) {
         "  -t, --threads N\n"
         "      CPU helper threads for lightweight host-side work.\n"
         "  --workers N\n"
-        "      Concurrent inference sessions. Default: 1. Values >1 improve independent-request concurrency but each worker allocates its own KV cache.\n"
+        "      Session-pool workers. Default: 1. Values >1 duplicate KV sessions and are intended only for smaller contexts.\n"
         "  --chdir DIR\n"
         "      Change working directory before loading the model or runtime assets.\n"
         "  --quality\n"
@@ -11900,7 +11940,7 @@ static void usage(FILE *fp) {
         "Notes:\n"
         "  Use /v1/chat/completions, /v1/responses, /v1/completions, or /v1/messages.\n"
         "  Larger --ctx values allocate more KV memory at startup; the startup log prints the estimate.\n"
-        "  --workers multiplies KV memory roughly by N; live continuation cache reuse is per worker.\n"
+        "  --workers multiplies KV memory roughly by N; for 1M context / tight 128GB systems keep it at 1.\n"
         "  Disk KV caching is best for agents that resend long prompts with stable prefixes.\n"
         "\n"
         "  -h, --help\n"
@@ -12055,6 +12095,7 @@ int main(int argc, char **argv) {
     if (ds4_engine_open(&engine, &cfg.engine) != 0) return 1;
 
     log_context_memory(cfg.engine.backend, cfg.ctx_size);
+    log_worker_memory_policy(cfg.engine.backend, cfg.ctx_size, cfg.workers);
 
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg.ctx_size) != 0) {
