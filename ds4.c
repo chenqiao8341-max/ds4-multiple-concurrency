@@ -15613,6 +15613,22 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
 }
 #endif
 
+void ds4_engine_scheduler_capabilities(ds4_engine *e, ds4_scheduler_capabilities *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->session_pool_workers = true;
+    out->chunked_prefill = true;
+    out->kv_block_tokens = 16;
+    out->max_batch_decode = 1;
+
+    /* DS4 currently exposes one mutable ds4_session timeline.  The server can
+     * run a session pool, but true vLLM-style scheduling needs graph kernels
+     * that accept per-sequence KV block tables and return one logits row per
+     * sequence.  Keep these capability bits false until the backend supports
+     * shared KV blocks instead of duplicating full sessions. */
+    (void)e;
+}
+
 /* =========================================================================
  * Engine API and Process Lock.
  * =========================================================================

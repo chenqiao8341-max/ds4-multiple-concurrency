@@ -92,6 +92,17 @@ typedef struct {
     uint64_t cap;
 } ds4_session_snapshot;
 
+typedef struct {
+    bool session_pool_workers;
+    bool shared_kv_blocks;
+    bool continuous_batching;
+    bool chunked_prefill;
+    bool batch_decode;
+    bool prefix_cache_blocks;
+    uint32_t kv_block_tokens;
+    uint32_t max_batch_decode;
+} ds4_scheduler_capabilities;
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
@@ -102,6 +113,7 @@ const char *ds4_think_max_prefix(void);
 uint32_t ds4_think_max_min_context(void);
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size);
 ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size);
+void ds4_engine_scheduler_capabilities(ds4_engine *e, ds4_scheduler_capabilities *out);
 bool ds4_log_is_tty(FILE *fp);
 void ds4_log(FILE *fp, ds4_log_type type, const char *fmt, ...);
 int ds4_engine_generate_argmax(ds4_engine *e, const ds4_tokens *prompt,

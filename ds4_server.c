@@ -7631,6 +7631,21 @@ typedef struct {
 static bool id_list_contains(const stop_list *ids, const char *id);
 static void id_list_push_unique(stop_list *ids, const char *id);
 
+typedef enum {
+    SERVER_SCHEDULER_SERIAL,
+    SERVER_SCHEDULER_SESSION_POOL,
+    SERVER_SCHEDULER_CONTINUOUS,
+} server_scheduler_mode;
+
+static const char *server_scheduler_mode_name(server_scheduler_mode mode) {
+    switch (mode) {
+    case SERVER_SCHEDULER_SERIAL: return "serial";
+    case SERVER_SCHEDULER_SESSION_POOL: return "session-pool";
+    case SERVER_SCHEDULER_CONTINUOUS: return "continuous";
+    }
+    return "unknown";
+}
+
 struct server {
     ds4_engine *engine;
     ds4_session *session;
@@ -7657,6 +7672,12 @@ struct server {
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
     int worker_count;
+    int scheduler_mode;
+    int max_active_sequences;
+    int max_batched_tokens;
+    int kv_block_tokens;
+    ds4_scheduler_capabilities scheduler_caps;
+    ds4_backend backend;
 };
 
 /* Jobs are stack-owned by the client thread.  The worker signals completion
@@ -11593,6 +11614,46 @@ static bool send_models(server *s, int fd) {
     return ok;
 }
 
+static void append_bool_json(buf *b, const char *name, bool value) {
+    buf_printf(b, "\"%s\":%s", name, value ? "true" : "false");
+}
+
+static bool send_scheduler(server *s, int fd) {
+    int ctx = s->session ? ds4_session_ctx(s->session) : 0;
+    ds4_context_memory m = ds4_context_memory_estimate(s->backend, ctx);
+    const ds4_scheduler_capabilities *c = &s->scheduler_caps;
+    buf b = {0};
+    buf_puts(&b, "{\"object\":\"ds4.scheduler\",");
+    buf_printf(&b, "\"mode\":\"%s\",", server_scheduler_mode_name((server_scheduler_mode)s->scheduler_mode));
+    buf_printf(&b, "\"workers\":%d,", s->worker_count);
+    buf_printf(&b, "\"max_active_sequences\":%d,", s->max_active_sequences);
+    buf_printf(&b, "\"max_batched_tokens\":%d,", s->max_batched_tokens);
+    buf_printf(&b, "\"kv_block_tokens\":%d,", s->kv_block_tokens);
+    buf_puts(&b, "\"capabilities\":{");
+    append_bool_json(&b, "session_pool_workers", c->session_pool_workers); buf_putc(&b, ',');
+    append_bool_json(&b, "shared_kv_blocks", c->shared_kv_blocks); buf_putc(&b, ',');
+    append_bool_json(&b, "continuous_batching", c->continuous_batching); buf_putc(&b, ',');
+    append_bool_json(&b, "chunked_prefill", c->chunked_prefill); buf_putc(&b, ',');
+    append_bool_json(&b, "batch_decode", c->batch_decode); buf_putc(&b, ',');
+    append_bool_json(&b, "prefix_cache_blocks", c->prefix_cache_blocks);
+    buf_puts(&b, "},");
+    buf_printf(&b, "\"engine_kv_block_tokens\":%u,\"engine_max_batch_decode\":%u,",
+               c->kv_block_tokens, c->max_batch_decode);
+    buf_printf(&b, "\"context_memory\":{\"total_bytes\":%llu,\"raw_bytes\":%llu,\"compressed_bytes\":%llu,\"scratch_bytes\":%llu,\"prefill_cap\":%u,\"raw_cap\":%u,\"comp_cap\":%u},",
+               (unsigned long long)m.total_bytes,
+               (unsigned long long)m.raw_bytes,
+               (unsigned long long)m.compressed_bytes,
+               (unsigned long long)m.scratch_bytes,
+               m.prefill_cap, m.raw_cap, m.comp_cap);
+    buf_puts(&b, "\"notes\":[");
+    buf_puts(&b, "\"session-pool workers duplicate KV sessions\",");
+    buf_puts(&b, "\"continuous mode requires shared KV block tables and batch decode support in ds4.c\"");
+    buf_puts(&b, "]}\n");
+    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
 static void client_done(server *s) {
     pthread_mutex_lock(&s->mu);
     if (s->clients > 0) s->clients--;
@@ -11627,6 +11688,11 @@ static void *client_main(void *arg) {
     }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models/deepseek-v4-flash")) {
         send_model(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/scheduler")) {
+        send_scheduler(s, fd);
         http_request_free(&hr);
         goto done;
     }
@@ -11744,6 +11810,10 @@ typedef struct {
     int ctx_size;
     int default_tokens;
     int workers;
+    server_scheduler_mode scheduler;
+    int max_active_sequences;
+    int max_batched_tokens;
+    int kv_block_tokens;
     const char *chdir_path;
     const char *trace_path;
     const char *kv_disk_dir;
@@ -11818,6 +11888,24 @@ static void log_worker_memory_policy(ds4_backend backend, int ctx_size, int work
     }
 }
 
+static void log_scheduler_policy(server_scheduler_mode mode,
+                                 const ds4_scheduler_capabilities *caps,
+                                 int max_active_sequences,
+                                 int max_batched_tokens,
+                                 int kv_block_tokens) {
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: scheduler mode=%s max_active_seqs=%d max_batched_tokens=%d kv_block_tokens=%d",
+               server_scheduler_mode_name(mode), max_active_sequences,
+               max_batched_tokens, kv_block_tokens);
+    if (mode == SERVER_SCHEDULER_CONTINUOUS) {
+        if (!caps || !caps->shared_kv_blocks || !caps->batch_decode || !caps->continuous_batching) {
+            server_log(DS4_LOG_ERROR,
+                       "ds4-server: continuous scheduler requested but backend lacks shared KV block tables and batch decode");
+            exit(2);
+        }
+    }
+}
+
 static void server_close_resources(server *s) {
     if (s->trace) {
         fclose(s->trace);
@@ -11873,6 +11961,14 @@ static void usage(FILE *fp) {
         "      CPU helper threads for lightweight host-side work.\n"
         "  --workers N\n"
         "      Session-pool workers. Default: 1. Values >1 duplicate KV sessions and are intended only for smaller contexts.\n"
+        "  --scheduler MODE\n"
+        "      serial, session-pool, or continuous. continuous requires shared-KV graph support and currently fails fast.\n"
+        "  --max-active-seqs N\n"
+        "      Scheduler admission budget for future continuous batching. Default: 16\n"
+        "  --max-batched-tokens N\n"
+        "      Chunked-prefill token budget for future continuous batching. Default: 2048\n"
+        "  --kv-block-tokens N\n"
+        "      Paged-KV planning block size in tokens. Default: 16\n"
         "  --chdir DIR\n"
         "      Change working directory before loading the model or runtime assets.\n"
         "  --quality\n"
@@ -11939,6 +12035,7 @@ static void usage(FILE *fp) {
         "\n"
         "Notes:\n"
         "  Use /v1/chat/completions, /v1/responses, /v1/completions, or /v1/messages.\n"
+        "  Use GET /v1/scheduler to inspect scheduler mode and shared-KV capabilities.\n"
         "  Larger --ctx values allocate more KV memory at startup; the startup log prints the estimate.\n"
         "  --workers multiplies KV memory roughly by N; for 1M context / tight 128GB systems keep it at 1.\n"
         "  Disk KV caching is best for agents that resend long prompts with stable prefixes.\n"
@@ -11953,6 +12050,15 @@ static ds4_backend parse_backend_arg(const char *s, const char *arg) {
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     server_log(DS4_LOG_DEFAULT, "ds4-server: invalid %s value: %s", arg, s);
     server_log(DS4_LOG_DEFAULT, "ds4-server: valid server backends are: metal, cuda, cpu");
+    exit(2);
+}
+
+static server_scheduler_mode parse_scheduler_arg(const char *s, const char *arg) {
+    if (!strcmp(s, "serial")) return SERVER_SCHEDULER_SERIAL;
+    if (!strcmp(s, "session-pool")) return SERVER_SCHEDULER_SESSION_POOL;
+    if (!strcmp(s, "continuous")) return SERVER_SCHEDULER_CONTINUOUS;
+    server_log(DS4_LOG_DEFAULT, "ds4-server: invalid %s value: %s", arg, s);
+    server_log(DS4_LOG_DEFAULT, "ds4-server: valid scheduler modes are: serial, session-pool, continuous");
     exit(2);
 }
 
@@ -11979,6 +12085,10 @@ static server_config parse_options(int argc, char **argv) {
         .ctx_size = 32768,
         .default_tokens = 393216,
         .workers = 1,
+        .scheduler = SERVER_SCHEDULER_SERIAL,
+        .max_active_sequences = 16,
+        .max_batched_tokens = 2048,
+        .kv_block_tokens = 16,
         .tool_memory_max_ids = DS4_TOOL_MEMORY_DEFAULT_MAX_IDS,
     };
     c.kv_cache = kv_cache_default_options();
@@ -12005,6 +12115,15 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.n_threads = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--workers")) {
             c.workers = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            if (c.workers > 1 && c.scheduler == SERVER_SCHEDULER_SERIAL) c.scheduler = SERVER_SCHEDULER_SESSION_POOL;
+        } else if (!strcmp(arg, "--scheduler")) {
+            c.scheduler = parse_scheduler_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--max-active-seqs")) {
+            c.max_active_sequences = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--max-batched-tokens")) {
+            c.max_batched_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--kv-block-tokens")) {
+            c.kv_block_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
             c.chdir_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--host")) {
@@ -12068,6 +12187,12 @@ static server_config parse_options(int argc, char **argv) {
                    "ds4-server: --kv-cache-cold-max-tokens must be 0 or >= --kv-cache-min-tokens");
         exit(2);
     }
+    if (c.scheduler == SERVER_SCHEDULER_SESSION_POOL && c.workers <= 1) {
+        c.workers = 2;
+    }
+    if (c.scheduler == SERVER_SCHEDULER_SERIAL && c.workers > 1) {
+        c.scheduler = SERVER_SCHEDULER_SESSION_POOL;
+    }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
     }
@@ -12096,6 +12221,12 @@ int main(int argc, char **argv) {
 
     log_context_memory(cfg.engine.backend, cfg.ctx_size);
     log_worker_memory_policy(cfg.engine.backend, cfg.ctx_size, cfg.workers);
+    ds4_scheduler_capabilities startup_caps;
+    ds4_engine_scheduler_capabilities(engine, &startup_caps);
+    log_scheduler_policy(cfg.scheduler, &startup_caps,
+                         cfg.max_active_sequences,
+                         cfg.max_batched_tokens,
+                         cfg.kv_block_tokens);
 
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg.ctx_size) != 0) {
@@ -12114,6 +12245,12 @@ int main(int argc, char **argv) {
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
     s.worker_count = cfg.workers;
+    s.scheduler_mode = cfg.scheduler;
+    s.max_active_sequences = cfg.max_active_sequences;
+    s.max_batched_tokens = cfg.max_batched_tokens;
+    s.kv_block_tokens = cfg.kv_block_tokens;
+    s.backend = cfg.engine.backend;
+    ds4_engine_scheduler_capabilities(engine, &s.scheduler_caps);
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
