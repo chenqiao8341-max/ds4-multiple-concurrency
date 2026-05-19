@@ -4,11 +4,11 @@
 /* OpenAI/Anthropic compatible local server.
  *
  * HTTP is intentionally simple: each client connection is handled by a small
- * blocking thread that parses one request, then queues a job to the single
- * Metal worker.  The worker owns the ds4_session and therefore owns all live KV
- * cache state.  That keeps session reuse, disk checkpointing, and future
- * batching decisions in one place instead of spreading graph mutations across
- * client threads. */
+ * blocking thread that parses one request, then queues a job to one or more
+ * inference workers.  Each worker owns one ds4_session and therefore owns its
+ * live KV cache state.  A single worker preserves the historical strongest
+ * live-session semantics; multiple workers trade some cross-request KV reuse
+ * for concurrent independent generations. */
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -7654,6 +7654,7 @@ struct server {
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
+    int worker_count;
 };
 
 /* Jobs are stack-owned by the client thread.  The worker signals completion
@@ -7665,6 +7666,7 @@ struct job {
     bool done;
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    bool primary_only;
     job *next;
 };
 
@@ -11379,17 +11381,43 @@ static job *dequeue(server *s) {
     return j;
 }
 
+typedef struct {
+    server *queue;
+    server *exec;
+    int id;
+} worker_arg;
+
+static void complete_job(job *j) {
+    pthread_mutex_lock(&j->mu);
+    j->done = true;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+}
+
+static bool request_needs_primary_worker(const request *r) {
+    return r && (r->has_tools ||
+                 r->responses_requires_live_tool_state ||
+                 r->anthropic_requires_live_tool_state);
+}
+
 static void *worker_main(void *arg) {
-    server *s = arg;
+    worker_arg *wa = arg;
+    server *queue = wa->queue;
+    server *exec = wa->exec;
+    const int worker_id = wa->id;
     for (;;) {
-        job *j = dequeue(s);
+        job *j = dequeue(queue);
         if (!j) break;
-        generate_job(s, j);
-        pthread_mutex_lock(&j->mu);
-        j->done = true;
-        pthread_cond_signal(&j->cv);
-        pthread_mutex_unlock(&j->mu);
+        if (worker_id != 0 && j->primary_only) {
+            if (enqueue(queue, j)) {
+                usleep(1000);
+                continue;
+            }
+        }
+        generate_job(exec, j);
+        complete_job(j);
     }
+    server_log(DS4_LOG_DEFAULT, "ds4-server: worker %d stopped", worker_id);
     return NULL;
 }
 
@@ -11614,6 +11642,7 @@ static void *client_main(void *arg) {
     memset(&j, 0, sizeof(j));
     j.fd = fd;
     j.req = req;
+    j.primary_only = s->worker_count > 1 && request_needs_primary_worker(&j.req);
     pthread_mutex_init(&j.mu, NULL);
     pthread_cond_init(&j.cv, NULL);
 
@@ -11687,6 +11716,7 @@ typedef struct {
     int port;
     int ctx_size;
     int default_tokens;
+    int workers;
     const char *chdir_path;
     const char *trace_path;
     const char *kv_disk_dir;
@@ -11768,6 +11798,20 @@ static void server_close_resources(server *s) {
     memset(s, 0, sizeof(*s));
 }
 
+
+static void worker_exec_close_resources(server *s) {
+    if (!s) return;
+    kv_cache_close(&s->kv);
+    tool_memory_free(&s->tool_mem);
+    live_tool_state_free(&s->responses_live);
+    live_tool_state_free(&s->anthropic_live);
+    visible_live_free(&s->thinking_live);
+    pthread_mutex_destroy(&s->tool_mu);
+    pthread_mutex_destroy(&s->trace_mu);
+    if (s->session) ds4_session_free(s->session);
+    memset(s, 0, sizeof(*s));
+}
+
 static void usage(FILE *fp) {
     fprintf(fp,
         "Usage: ds4-server [options]\n"
@@ -11787,6 +11831,8 @@ static void usage(FILE *fp) {
         "      Default max output tokens when the client omits a limit. Default: 393216 (384K)\n"
         "  -t, --threads N\n"
         "      CPU helper threads for lightweight host-side work.\n"
+        "  --workers N\n"
+        "      Concurrent inference sessions. Default: 1. Values >1 improve independent-request concurrency but each worker allocates its own KV cache.\n"
         "  --chdir DIR\n"
         "      Change working directory before loading the model or runtime assets.\n"
         "  --quality\n"
@@ -11854,6 +11900,7 @@ static void usage(FILE *fp) {
         "Notes:\n"
         "  Use /v1/chat/completions, /v1/responses, /v1/completions, or /v1/messages.\n"
         "  Larger --ctx values allocate more KV memory at startup; the startup log prints the estimate.\n"
+        "  --workers multiplies KV memory roughly by N; live continuation cache reuse is per worker.\n"
         "  Disk KV caching is best for agents that resend long prompts with stable prefixes.\n"
         "\n"
         "  -h, --help\n"
@@ -11891,6 +11938,7 @@ static server_config parse_options(int argc, char **argv) {
         .port = 8000,
         .ctx_size = 32768,
         .default_tokens = 393216,
+        .workers = 1,
         .tool_memory_max_ids = DS4_TOOL_MEMORY_DEFAULT_MAX_IDS,
     };
     c.kv_cache = kv_cache_default_options();
@@ -11915,6 +11963,8 @@ static server_config parse_options(int argc, char **argv) {
             c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--workers")) {
+            c.workers = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
             c.chdir_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--host")) {
@@ -12022,6 +12072,7 @@ int main(int argc, char **argv) {
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    s.worker_count = cfg.workers;
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
@@ -12045,10 +12096,76 @@ int main(int argc, char **argv) {
         }
         setvbuf(s.trace, NULL, _IONBF, 0);
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
+        if (cfg.workers > 1) {
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: trace output is written only by worker 0 when --workers > 1");
+        }
     }
 
-    pthread_t worker;
-    if (pthread_create(&worker, NULL, worker_main, &s) != 0) die("failed to start worker");
+    pthread_t *workers = xmalloc((size_t)cfg.workers * sizeof(*workers));
+    worker_arg *worker_args = xmalloc((size_t)cfg.workers * sizeof(*worker_args));
+    server *worker_exec = NULL;
+    if (cfg.workers > 1) {
+        worker_exec = xmalloc((size_t)cfg.workers * sizeof(*worker_exec));
+        memset(worker_exec, 0, (size_t)cfg.workers * sizeof(*worker_exec));
+    }
+
+    worker_args[0].queue = &s;
+    worker_args[0].exec = &s;
+    worker_args[0].id = 0;
+    if (cfg.workers > 1) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: starting %d inference workers; each worker owns a separate KV session",
+                   cfg.workers);
+    }
+    if (pthread_create(&workers[0], NULL, worker_main, &worker_args[0]) != 0) die("failed to start worker");
+    int workers_started = 1;
+    for (int wi = 1; wi < cfg.workers; wi++) {
+        server *ws = &worker_exec[wi];
+        memset(ws, 0, sizeof(*ws));
+        ws->engine = engine;
+        ws->default_tokens = cfg.default_tokens;
+        ws->disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
+        ws->tool_mem.max_entries = cfg.tool_memory_max_ids;
+        ws->enable_cors = cfg.enable_cors;
+        ws->seq = ((uint64_t)wi) << 48;
+        pthread_mutex_init(&ws->tool_mu, NULL);
+        pthread_mutex_init(&ws->trace_mu, NULL);
+        if (ds4_session_create(&ws->session, engine, cfg.ctx_size) != 0) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: failed to create worker %d %s session",
+                       wi, ds4_backend_name(cfg.engine.backend));
+            pthread_mutex_lock(&s.mu);
+            s.stopping = true;
+            pthread_cond_broadcast(&s.cv);
+            pthread_mutex_unlock(&s.mu);
+            for (int jn = 0; jn < workers_started; jn++) pthread_join(workers[jn], NULL);
+            for (int jn = 1; jn < wi; jn++) worker_exec_close_resources(&worker_exec[jn]);
+            free(worker_exec);
+            free(worker_args);
+            free(workers);
+            server_close_resources(&s);
+            return 1;
+        }
+        worker_args[wi].queue = &s;
+        worker_args[wi].exec = ws;
+        worker_args[wi].id = wi;
+        if (pthread_create(&workers[wi], NULL, worker_main, &worker_args[wi]) != 0) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: failed to start worker %d", wi);
+            worker_exec_close_resources(ws);
+            pthread_mutex_lock(&s.mu);
+            s.stopping = true;
+            pthread_cond_broadcast(&s.cv);
+            pthread_mutex_unlock(&s.mu);
+            for (int jn = 0; jn < workers_started; jn++) pthread_join(workers[jn], NULL);
+            for (int jn = 1; jn < wi; jn++) worker_exec_close_resources(&worker_exec[jn]);
+            free(worker_exec);
+            free(worker_args);
+            free(workers);
+            server_close_resources(&s);
+            return 1;
+        }
+        workers_started++;
+    }
 
     int lfd = listen_on(cfg.host, cfg.port);
     if (lfd < 0) {
@@ -12057,7 +12174,11 @@ int main(int argc, char **argv) {
         s.stopping = true;
         pthread_cond_broadcast(&s.cv);
         pthread_mutex_unlock(&s.mu);
-        pthread_join(worker, NULL);
+        for (int wi = 0; wi < workers_started; wi++) pthread_join(workers[wi], NULL);
+        for (int wi = 1; wi < cfg.workers; wi++) worker_exec_close_resources(&worker_exec[wi]);
+        free(worker_exec);
+        free(worker_args);
+        free(workers);
         server_close_resources(&s);
         return 1;
     }
@@ -12106,7 +12227,7 @@ int main(int argc, char **argv) {
     s.stopping = true;
     pthread_cond_broadcast(&s.cv);
     pthread_mutex_unlock(&s.mu);
-    pthread_join(worker, NULL);
+    for (int wi = 0; wi < workers_started; wi++) pthread_join(workers[wi], NULL);
     pthread_mutex_lock(&s.mu);
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
@@ -12118,6 +12239,10 @@ int main(int argc, char **argv) {
                    tokens->len);
         kv_cache_store_current(&s, "shutdown");
     }
+    for (int wi = 1; wi < cfg.workers; wi++) worker_exec_close_resources(&worker_exec[wi]);
+    free(worker_exec);
+    free(worker_args);
+    free(workers);
     server_close_resources(&s);
     return 0;
 }
