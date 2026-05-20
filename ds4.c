@@ -15629,6 +15629,200 @@ void ds4_engine_scheduler_capabilities(ds4_engine *e, ds4_scheduler_capabilities
     (void)e;
 }
 
+
+/* =========================================================================
+ * Paged KV Arena Metadata.
+ * =========================================================================
+ *
+ * This is the v4 ownership layer for vLLM-style scheduling.  It deliberately
+ * manages only sequence/block metadata today: no attention kernel reads these
+ * tables yet, so ds4_engine_scheduler_capabilities() keeps shared_kv_blocks and
+ * batch_decode disabled.  The important property is that sequence admission,
+ * block allocation, rewind, and release are now real engine-owned operations
+ * instead of being sketched in ds4-server.
+ */
+
+struct ds4_sequence {
+    ds4_kv_arena *arena;
+    uint32_t id;
+    uint32_t n_tokens;
+    uint32_t n_blocks;
+    uint32_t cap_blocks;
+    uint32_t *block_table;
+};
+
+struct ds4_kv_arena {
+    uint32_t block_tokens;
+    uint32_t max_sequences;
+    uint32_t active_sequences;
+    uint32_t total_blocks;
+    uint32_t free_blocks;
+    uint32_t total_tokens;
+    uint32_t *free_stack;
+    ds4_sequence **sequences;
+};
+
+static uint32_t ds4_div_ceil_u32(uint32_t a, uint32_t b) {
+    return b ? (a + b - 1u) / b : 0u;
+}
+
+static int ds4_sequence_reserve_blocks(ds4_sequence *seq, uint32_t cap) {
+    if (!seq) return 1;
+    if (cap <= seq->cap_blocks) return 0;
+    uint32_t next = seq->cap_blocks ? seq->cap_blocks : 4u;
+    while (next < cap) {
+        if (next > UINT32_MAX / 2u) return 1;
+        next *= 2u;
+    }
+    seq->block_table = xrealloc(seq->block_table, (size_t)next * sizeof(seq->block_table[0]));
+    seq->cap_blocks = next;
+    return 0;
+}
+
+int ds4_kv_arena_create(ds4_kv_arena **out, const ds4_kv_arena_options *opt) {
+    if (!out || !opt) return 1;
+    *out = NULL;
+    if (opt->block_tokens == 0 || opt->max_sequences == 0 || opt->max_tokens == 0) return 1;
+
+    const uint32_t total_blocks = ds4_div_ceil_u32(opt->max_tokens, opt->block_tokens);
+    if (total_blocks == 0) return 1;
+
+    ds4_kv_arena *arena = xcalloc(1, sizeof(*arena));
+    arena->block_tokens = opt->block_tokens;
+    arena->max_sequences = opt->max_sequences;
+    arena->total_blocks = total_blocks;
+    arena->free_blocks = total_blocks;
+    arena->free_stack = xmalloc((size_t)total_blocks * sizeof(arena->free_stack[0]));
+    arena->sequences = xcalloc((size_t)opt->max_sequences, sizeof(arena->sequences[0]));
+
+    for (uint32_t i = 0; i < total_blocks; i++) {
+        arena->free_stack[i] = total_blocks - 1u - i;
+    }
+
+    *out = arena;
+    return 0;
+}
+
+void ds4_kv_arena_free(ds4_kv_arena *arena) {
+    if (!arena) return;
+    if (arena->sequences) {
+        for (uint32_t i = 0; i < arena->max_sequences; i++) {
+            ds4_sequence *seq = arena->sequences[i];
+            if (!seq) continue;
+            free(seq->block_table);
+            free(seq);
+        }
+    }
+    free(arena->sequences);
+    free(arena->free_stack);
+    free(arena);
+}
+
+void ds4_kv_arena_stats_get(ds4_kv_arena *arena, ds4_kv_arena_stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!arena) return;
+    out->block_tokens = arena->block_tokens;
+    out->max_sequences = arena->max_sequences;
+    out->active_sequences = arena->active_sequences;
+    out->total_blocks = arena->total_blocks;
+    out->free_blocks = arena->free_blocks;
+    out->used_blocks = arena->total_blocks - arena->free_blocks;
+    out->total_tokens = arena->total_tokens;
+}
+
+int ds4_kv_arena_sequence_create(ds4_kv_arena *arena, ds4_sequence **out) {
+    if (!arena || !out) return 1;
+    *out = NULL;
+    if (arena->active_sequences >= arena->max_sequences) return 1;
+
+    uint32_t id = UINT32_MAX;
+    for (uint32_t i = 0; i < arena->max_sequences; i++) {
+        if (!arena->sequences[i]) {
+            id = i;
+            break;
+        }
+    }
+    if (id == UINT32_MAX) return 1;
+
+    ds4_sequence *seq = xcalloc(1, sizeof(*seq));
+    seq->arena = arena;
+    seq->id = id;
+    arena->sequences[id] = seq;
+    arena->active_sequences++;
+    *out = seq;
+    return 0;
+}
+
+void ds4_kv_arena_sequence_free(ds4_sequence *seq) {
+    if (!seq) return;
+    ds4_kv_arena *arena = seq->arena;
+    if (arena) {
+        for (uint32_t i = seq->n_blocks; i > 0; i--) {
+            arena->free_stack[arena->free_blocks++] = seq->block_table[i - 1u];
+        }
+        if (arena->total_tokens >= seq->n_tokens) arena->total_tokens -= seq->n_tokens;
+        else arena->total_tokens = 0;
+        if (seq->id < arena->max_sequences && arena->sequences[seq->id] == seq) {
+            arena->sequences[seq->id] = NULL;
+        }
+        if (arena->active_sequences != 0) arena->active_sequences--;
+    }
+    free(seq->block_table);
+    free(seq);
+}
+
+int ds4_sequence_append_tokens(ds4_sequence *seq, uint32_t n_tokens) {
+    if (!seq || !seq->arena) return 1;
+    if (n_tokens == 0) return 0;
+    if (seq->n_tokens > UINT32_MAX - n_tokens) return 1;
+
+    ds4_kv_arena *arena = seq->arena;
+    const uint32_t new_tokens = seq->n_tokens + n_tokens;
+    const uint32_t need_blocks = ds4_div_ceil_u32(new_tokens, arena->block_tokens);
+    if (need_blocks < seq->n_blocks) return 1;
+    const uint32_t add_blocks = need_blocks - seq->n_blocks;
+    if (add_blocks > arena->free_blocks) return 1;
+    if (ds4_sequence_reserve_blocks(seq, need_blocks) != 0) return 1;
+
+    for (uint32_t i = 0; i < add_blocks; i++) {
+        seq->block_table[seq->n_blocks++] = arena->free_stack[--arena->free_blocks];
+    }
+    seq->n_tokens = new_tokens;
+    if (arena->total_tokens <= UINT32_MAX - n_tokens) arena->total_tokens += n_tokens;
+    else arena->total_tokens = UINT32_MAX;
+    return 0;
+}
+
+int ds4_sequence_rewind(ds4_sequence *seq, uint32_t n_tokens) {
+    if (!seq || !seq->arena) return 1;
+    if (n_tokens > seq->n_tokens) return 1;
+
+    ds4_kv_arena *arena = seq->arena;
+    const uint32_t old_tokens = seq->n_tokens;
+    const uint32_t keep_tokens = old_tokens - n_tokens;
+    const uint32_t keep_blocks = ds4_div_ceil_u32(keep_tokens, arena->block_tokens);
+    while (seq->n_blocks > keep_blocks) {
+        arena->free_stack[arena->free_blocks++] = seq->block_table[--seq->n_blocks];
+    }
+    seq->n_tokens = keep_tokens;
+    if (arena->total_tokens >= n_tokens) arena->total_tokens -= n_tokens;
+    else arena->total_tokens = 0;
+    return 0;
+}
+
+uint32_t ds4_sequence_token_count(const ds4_sequence *seq) {
+    return seq ? seq->n_tokens : 0;
+}
+
+uint32_t ds4_sequence_block_count(const ds4_sequence *seq) {
+    return seq ? seq->n_blocks : 0;
+}
+
+const uint32_t *ds4_sequence_block_table(const ds4_sequence *seq) {
+    return seq ? seq->block_table : NULL;
+}
+
 /* =========================================================================
  * Engine API and Process Lock.
  * =========================================================================

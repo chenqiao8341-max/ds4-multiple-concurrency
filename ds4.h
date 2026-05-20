@@ -56,6 +56,8 @@ typedef struct {
 
 typedef struct ds4_engine ds4_engine;
 typedef struct ds4_session ds4_session;
+typedef struct ds4_kv_arena ds4_kv_arena;
+typedef struct ds4_sequence ds4_sequence;
 
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 
@@ -102,6 +104,22 @@ typedef struct {
     uint32_t kv_block_tokens;
     uint32_t max_batch_decode;
 } ds4_scheduler_capabilities;
+
+typedef struct {
+    uint32_t block_tokens;
+    uint32_t max_sequences;
+    uint32_t max_tokens;
+} ds4_kv_arena_options;
+
+typedef struct {
+    uint32_t block_tokens;
+    uint32_t max_sequences;
+    uint32_t active_sequences;
+    uint32_t total_blocks;
+    uint32_t free_blocks;
+    uint32_t used_blocks;
+    uint32_t total_tokens;
+} ds4_kv_arena_stats;
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 void ds4_engine_close(ds4_engine *e);
@@ -208,5 +226,16 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
 void ds4_session_snapshot_free(ds4_session_snapshot *snap);
+
+int ds4_kv_arena_create(ds4_kv_arena **out, const ds4_kv_arena_options *opt);
+void ds4_kv_arena_free(ds4_kv_arena *arena);
+void ds4_kv_arena_stats_get(ds4_kv_arena *arena, ds4_kv_arena_stats *out);
+int ds4_kv_arena_sequence_create(ds4_kv_arena *arena, ds4_sequence **out);
+void ds4_kv_arena_sequence_free(ds4_sequence *seq);
+int ds4_sequence_append_tokens(ds4_sequence *seq, uint32_t n_tokens);
+int ds4_sequence_rewind(ds4_sequence *seq, uint32_t n_tokens);
+uint32_t ds4_sequence_token_count(const ds4_sequence *seq);
+uint32_t ds4_sequence_block_count(const ds4_sequence *seq);
+const uint32_t *ds4_sequence_block_table(const ds4_sequence *seq);
 
 #endif

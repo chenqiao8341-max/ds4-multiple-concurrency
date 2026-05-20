@@ -7678,6 +7678,7 @@ struct server {
     int kv_block_tokens;
     ds4_scheduler_capabilities scheduler_caps;
     ds4_backend backend;
+    ds4_kv_arena *kv_arena;
 };
 
 /* Jobs are stack-owned by the client thread.  The worker signals completion
@@ -11639,6 +11640,11 @@ static bool send_scheduler(server *s, int fd) {
     buf_puts(&b, "},");
     buf_printf(&b, "\"engine_kv_block_tokens\":%u,\"engine_max_batch_decode\":%u,",
                c->kv_block_tokens, c->max_batch_decode);
+    ds4_kv_arena_stats a;
+    ds4_kv_arena_stats_get(s->kv_arena, &a);
+    buf_printf(&b, "\"paged_kv_arena\":{\"block_tokens\":%u,\"max_sequences\":%u,\"active_sequences\":%u,\"total_blocks\":%u,\"free_blocks\":%u,\"used_blocks\":%u,\"total_tokens\":%u},",
+               a.block_tokens, a.max_sequences, a.active_sequences,
+               a.total_blocks, a.free_blocks, a.used_blocks, a.total_tokens);
     buf_printf(&b, "\"context_memory\":{\"total_bytes\":%llu,\"raw_bytes\":%llu,\"compressed_bytes\":%llu,\"scratch_bytes\":%llu,\"prefill_cap\":%u,\"raw_cap\":%u,\"comp_cap\":%u},",
                (unsigned long long)m.total_bytes,
                (unsigned long long)m.raw_bytes,
@@ -11907,6 +11913,8 @@ static void log_scheduler_policy(server_scheduler_mode mode,
 }
 
 static void server_close_resources(server *s) {
+    ds4_kv_arena_free(s->kv_arena);
+    s->kv_arena = NULL;
     if (s->trace) {
         fclose(s->trace);
         s->trace = NULL;
@@ -12251,6 +12259,16 @@ int main(int argc, char **argv) {
     s.kv_block_tokens = cfg.kv_block_tokens;
     s.backend = cfg.engine.backend;
     ds4_engine_scheduler_capabilities(engine, &s.scheduler_caps);
+    ds4_kv_arena_options arena_opt = {
+        .block_tokens = (uint32_t)cfg.kv_block_tokens,
+        .max_sequences = (uint32_t)cfg.max_active_sequences,
+        .max_tokens = (uint32_t)cfg.ctx_size,
+    };
+    if (ds4_kv_arena_create(&s.kv_arena, &arena_opt) != 0) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: failed to create paged KV arena");
+        server_close_resources(&s);
+        return 1;
+    }
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
@@ -12435,6 +12453,57 @@ static void test_assert(bool cond, const char *file, int line, const char *expr)
 }
 
 #define TEST_ASSERT(expr) test_assert((expr), __FILE__, __LINE__, #expr)
+
+static void test_paged_kv_arena_alloc_rewind_reuse(void) {
+    ds4_kv_arena *arena = NULL;
+    ds4_kv_arena_options opt = {
+        .block_tokens = 4,
+        .max_sequences = 2,
+        .max_tokens = 16,
+    };
+    TEST_ASSERT(ds4_kv_arena_create(&arena, &opt) == 0);
+    ds4_kv_arena_stats st;
+    ds4_kv_arena_stats_get(arena, &st);
+    TEST_ASSERT(st.total_blocks == 4);
+    TEST_ASSERT(st.free_blocks == 4);
+
+    ds4_sequence *a = NULL;
+    ds4_sequence *b = NULL;
+    ds4_sequence *c = NULL;
+    TEST_ASSERT(ds4_kv_arena_sequence_create(arena, &a) == 0);
+    TEST_ASSERT(ds4_kv_arena_sequence_create(arena, &b) == 0);
+    TEST_ASSERT(ds4_kv_arena_sequence_create(arena, &c) != 0);
+
+    TEST_ASSERT(ds4_sequence_append_tokens(a, 5) == 0);
+    TEST_ASSERT(ds4_sequence_token_count(a) == 5);
+    TEST_ASSERT(ds4_sequence_block_count(a) == 2);
+    TEST_ASSERT(ds4_sequence_append_tokens(b, 8) == 0);
+    TEST_ASSERT(ds4_sequence_block_count(b) == 2);
+    ds4_kv_arena_stats_get(arena, &st);
+    TEST_ASSERT(st.free_blocks == 0);
+    TEST_ASSERT(st.used_blocks == 4);
+    TEST_ASSERT(ds4_sequence_append_tokens(a, 1) == 0);
+    TEST_ASSERT(ds4_sequence_append_tokens(a, 3) != 0);
+
+    const uint32_t old_block = ds4_sequence_block_table(a)[1];
+    TEST_ASSERT(ds4_sequence_rewind(a, 2) == 0);
+    TEST_ASSERT(ds4_sequence_token_count(a) == 4);
+    TEST_ASSERT(ds4_sequence_block_count(a) == 1);
+    ds4_kv_arena_stats_get(arena, &st);
+    TEST_ASSERT(st.free_blocks == 1);
+
+    TEST_ASSERT(ds4_sequence_append_tokens(a, 1) == 0);
+    TEST_ASSERT(ds4_sequence_block_count(a) == 2);
+    TEST_ASSERT(ds4_sequence_block_table(a)[1] == old_block);
+
+    ds4_kv_arena_sequence_free(a);
+    ds4_kv_arena_sequence_free(b);
+    ds4_kv_arena_stats_get(arena, &st);
+    TEST_ASSERT(st.active_sequences == 0);
+    TEST_ASSERT(st.free_blocks == st.total_blocks);
+    TEST_ASSERT(st.total_tokens == 0);
+    ds4_kv_arena_free(arena);
+}
 
 static void test_tool_schema_order_from_anthropic_schema(void) {
     tool_schema_orders orders = {0};
@@ -15776,6 +15845,7 @@ static void test_thinking_canonical_non_thinking_mode_noop(void) {
 }
 
 static void ds4_server_unit_tests_run(void) {
+    test_paged_kv_arena_alloc_rewind_reuse();
     test_request_defaults_use_min_p_filtering();
     test_reasoning_effort_mapping();
     test_api_thinking_controls_parse();
