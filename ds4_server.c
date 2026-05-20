@@ -11642,9 +11642,10 @@ static bool send_scheduler(server *s, int fd) {
                c->kv_block_tokens, c->max_batch_decode);
     ds4_kv_arena_stats a;
     ds4_kv_arena_stats_get(s->kv_arena, &a);
-    buf_printf(&b, "\"paged_kv_arena\":{\"block_tokens\":%u,\"max_sequences\":%u,\"active_sequences\":%u,\"total_blocks\":%u,\"free_blocks\":%u,\"used_blocks\":%u,\"total_tokens\":%u},",
+    buf_printf(&b, "\"paged_kv_arena\":{\"block_tokens\":%u,\"max_sequences\":%u,\"active_sequences\":%u,\"total_blocks\":%u,\"free_blocks\":%u,\"used_blocks\":%u,\"total_tokens\":%u,\"raw_row_floats\":%u,\"raw_bytes\":%llu},",
                a.block_tokens, a.max_sequences, a.active_sequences,
-               a.total_blocks, a.free_blocks, a.used_blocks, a.total_tokens);
+               a.total_blocks, a.free_blocks, a.used_blocks, a.total_tokens,
+               a.raw_row_floats, (unsigned long long)a.raw_bytes);
     buf_printf(&b, "\"context_memory\":{\"total_bytes\":%llu,\"raw_bytes\":%llu,\"compressed_bytes\":%llu,\"scratch_bytes\":%llu,\"prefill_cap\":%u,\"raw_cap\":%u,\"comp_cap\":%u},",
                (unsigned long long)m.total_bytes,
                (unsigned long long)m.raw_bytes,
@@ -12460,12 +12461,15 @@ static void test_paged_kv_arena_alloc_rewind_reuse(void) {
         .block_tokens = 4,
         .max_sequences = 2,
         .max_tokens = 16,
+        .raw_row_floats = 3,
     };
     TEST_ASSERT(ds4_kv_arena_create(&arena, &opt) == 0);
     ds4_kv_arena_stats st;
     ds4_kv_arena_stats_get(arena, &st);
     TEST_ASSERT(st.total_blocks == 4);
     TEST_ASSERT(st.free_blocks == 4);
+    TEST_ASSERT(st.raw_row_floats == 3);
+    TEST_ASSERT(st.raw_bytes == 16u * 3u * sizeof(float));
 
     ds4_sequence *a = NULL;
     ds4_sequence *b = NULL;
@@ -12477,6 +12481,13 @@ static void test_paged_kv_arena_alloc_rewind_reuse(void) {
     TEST_ASSERT(ds4_sequence_append_tokens(a, 5) == 0);
     TEST_ASSERT(ds4_sequence_token_count(a) == 5);
     TEST_ASSERT(ds4_sequence_block_count(a) == 2);
+    float row_a[3] = {1.0f, 2.0f, 3.0f};
+    float row_out[3] = {0};
+    TEST_ASSERT(ds4_sequence_write_raw_kv(a, 4, row_a, 3) == 0);
+    TEST_ASSERT(ds4_sequence_read_raw_kv(a, 4, row_out, 3) == 0);
+    TEST_ASSERT(row_out[0] == 1.0f && row_out[1] == 2.0f && row_out[2] == 3.0f);
+    TEST_ASSERT(ds4_sequence_read_raw_kv(a, 5, row_out, 3) != 0);
+    TEST_ASSERT(ds4_sequence_read_raw_kv(a, 4, row_out, 2) != 0);
     TEST_ASSERT(ds4_sequence_append_tokens(b, 8) == 0);
     TEST_ASSERT(ds4_sequence_block_count(b) == 2);
     ds4_kv_arena_stats_get(arena, &st);
@@ -12495,6 +12506,9 @@ static void test_paged_kv_arena_alloc_rewind_reuse(void) {
     TEST_ASSERT(ds4_sequence_append_tokens(a, 1) == 0);
     TEST_ASSERT(ds4_sequence_block_count(a) == 2);
     TEST_ASSERT(ds4_sequence_block_table(a)[1] == old_block);
+    row_out[0] = row_out[1] = row_out[2] = -1.0f;
+    TEST_ASSERT(ds4_sequence_read_raw_kv(a, 4, row_out, 3) == 0);
+    TEST_ASSERT(row_out[0] == 0.0f && row_out[1] == 0.0f && row_out[2] == 0.0f);
 
     ds4_kv_arena_sequence_free(a);
     ds4_kv_arena_sequence_free(b);

@@ -15658,12 +15658,33 @@ struct ds4_kv_arena {
     uint32_t total_blocks;
     uint32_t free_blocks;
     uint32_t total_tokens;
+    uint32_t raw_row_floats;
+    float *raw_rows;
     uint32_t *free_stack;
     ds4_sequence **sequences;
 };
 
 static uint32_t ds4_div_ceil_u32(uint32_t a, uint32_t b) {
     return b ? (a + b - 1u) / b : 0u;
+}
+
+static bool ds4_u64_mul_overflow(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0 && b > UINT64_MAX / a) return true;
+    *out = a * b;
+    return false;
+}
+
+static float *ds4_kv_arena_raw_row_ptr(ds4_kv_arena *arena, uint32_t block, uint32_t offset) {
+    if (!arena || !arena->raw_rows || arena->raw_row_floats == 0) return NULL;
+    if (block >= arena->total_blocks || offset >= arena->block_tokens) return NULL;
+    const uint64_t row = (uint64_t)block * arena->block_tokens + offset;
+    return arena->raw_rows + row * arena->raw_row_floats;
+}
+
+static void ds4_kv_arena_clear_raw_block(ds4_kv_arena *arena, uint32_t block) {
+    float *row0 = ds4_kv_arena_raw_row_ptr(arena, block, 0);
+    if (!row0) return;
+    memset(row0, 0, (size_t)arena->block_tokens * arena->raw_row_floats * sizeof(float));
 }
 
 static int ds4_sequence_reserve_blocks(ds4_sequence *seq, uint32_t cap) {
@@ -15692,6 +15713,19 @@ int ds4_kv_arena_create(ds4_kv_arena **out, const ds4_kv_arena_options *opt) {
     arena->max_sequences = opt->max_sequences;
     arena->total_blocks = total_blocks;
     arena->free_blocks = total_blocks;
+    arena->raw_row_floats = opt->raw_row_floats;
+    if (arena->raw_row_floats != 0) {
+        uint64_t rows, floats, bytes;
+        if (ds4_u64_mul_overflow((uint64_t)total_blocks, (uint64_t)opt->block_tokens, &rows) ||
+            ds4_u64_mul_overflow(rows, (uint64_t)arena->raw_row_floats, &floats) ||
+            ds4_u64_mul_overflow(floats, sizeof(float), &bytes) ||
+            bytes > SIZE_MAX)
+        {
+            free(arena);
+            return 1;
+        }
+        arena->raw_rows = xmalloc_zeroed((size_t)floats, sizeof(float));
+    }
     arena->free_stack = xmalloc((size_t)total_blocks * sizeof(arena->free_stack[0]));
     arena->sequences = xcalloc((size_t)opt->max_sequences, sizeof(arena->sequences[0]));
 
@@ -15715,6 +15749,7 @@ void ds4_kv_arena_free(ds4_kv_arena *arena) {
     }
     free(arena->sequences);
     free(arena->free_stack);
+    free(arena->raw_rows);
     free(arena);
 }
 
@@ -15729,6 +15764,10 @@ void ds4_kv_arena_stats_get(ds4_kv_arena *arena, ds4_kv_arena_stats *out) {
     out->free_blocks = arena->free_blocks;
     out->used_blocks = arena->total_blocks - arena->free_blocks;
     out->total_tokens = arena->total_tokens;
+    out->raw_row_floats = arena->raw_row_floats;
+    if (arena->raw_row_floats != 0) {
+        out->raw_bytes = (uint64_t)arena->total_blocks * arena->block_tokens * arena->raw_row_floats * sizeof(float);
+    }
 }
 
 int ds4_kv_arena_sequence_create(ds4_kv_arena *arena, ds4_sequence **out) {
@@ -15786,7 +15825,9 @@ int ds4_sequence_append_tokens(ds4_sequence *seq, uint32_t n_tokens) {
     if (ds4_sequence_reserve_blocks(seq, need_blocks) != 0) return 1;
 
     for (uint32_t i = 0; i < add_blocks; i++) {
-        seq->block_table[seq->n_blocks++] = arena->free_stack[--arena->free_blocks];
+        const uint32_t block = arena->free_stack[--arena->free_blocks];
+        ds4_kv_arena_clear_raw_block(arena, block);
+        seq->block_table[seq->n_blocks++] = block;
     }
     seq->n_tokens = new_tokens;
     if (arena->total_tokens <= UINT32_MAX - n_tokens) arena->total_tokens += n_tokens;
@@ -15821,6 +15862,34 @@ uint32_t ds4_sequence_block_count(const ds4_sequence *seq) {
 
 const uint32_t *ds4_sequence_block_table(const ds4_sequence *seq) {
     return seq ? seq->block_table : NULL;
+}
+
+
+static float *ds4_sequence_raw_kv_ptr(const ds4_sequence *seq, uint32_t token_index, uint32_t n_floats) {
+    if (!seq || !seq->arena) return NULL;
+    ds4_kv_arena *arena = seq->arena;
+    if (!arena->raw_rows || arena->raw_row_floats == 0 || n_floats != arena->raw_row_floats) return NULL;
+    if (token_index >= seq->n_tokens) return NULL;
+    const uint32_t logical_block = token_index / arena->block_tokens;
+    const uint32_t offset = token_index % arena->block_tokens;
+    if (logical_block >= seq->n_blocks) return NULL;
+    return ds4_kv_arena_raw_row_ptr(arena, seq->block_table[logical_block], offset);
+}
+
+int ds4_sequence_write_raw_kv(ds4_sequence *seq, uint32_t token_index, const float *row, uint32_t n_floats) {
+    if (!row) return 1;
+    float *dst = ds4_sequence_raw_kv_ptr(seq, token_index, n_floats);
+    if (!dst) return 1;
+    memcpy(dst, row, (size_t)n_floats * sizeof(float));
+    return 0;
+}
+
+int ds4_sequence_read_raw_kv(const ds4_sequence *seq, uint32_t token_index, float *out, uint32_t n_floats) {
+    if (!out) return 1;
+    float *src = ds4_sequence_raw_kv_ptr(seq, token_index, n_floats);
+    if (!src) return 1;
+    memcpy(out, src, (size_t)n_floats * sizeof(float));
+    return 0;
 }
 
 /* =========================================================================

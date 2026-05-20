@@ -109,6 +109,7 @@ typedef struct {
     uint32_t block_tokens;
     uint32_t max_sequences;
     uint32_t max_tokens;
+    uint32_t raw_row_floats;
 } ds4_kv_arena_options;
 
 typedef struct {
@@ -119,6 +120,8 @@ typedef struct {
     uint32_t free_blocks;
     uint32_t used_blocks;
     uint32_t total_tokens;
+    uint32_t raw_row_floats;
+    uint64_t raw_bytes;
 } ds4_kv_arena_stats;
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
@@ -237,5 +240,7 @@ int ds4_sequence_rewind(ds4_sequence *seq, uint32_t n_tokens);
 uint32_t ds4_sequence_token_count(const ds4_sequence *seq);
 uint32_t ds4_sequence_block_count(const ds4_sequence *seq);
 const uint32_t *ds4_sequence_block_table(const ds4_sequence *seq);
+int ds4_sequence_write_raw_kv(ds4_sequence *seq, uint32_t token_index, const float *row, uint32_t n_floats);
+int ds4_sequence_read_raw_kv(const ds4_sequence *seq, uint32_t token_index, float *out, uint32_t n_floats);
 
 #endif
